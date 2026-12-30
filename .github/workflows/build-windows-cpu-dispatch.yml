@@ -1,0 +1,170 @@
+name: Build Windows CPU-dispatch binaries
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-windows-cpu-dispatch.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'runtime/**'
+      - 'games/wonder/**'
+      - 'third_party/**'
+      - 'assets/**'
+      - 'VERSION'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Cache portable build tools
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sw-tools
+          key: sw-tools-${{ runner.os }}-llvm-mingw-20261104-vulkan-1.4.357.0
+
+      - name: Install portable build tools
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'sw-tools'
+          $downloads = Join-Path $env:RUNNER_TEMP 'sw-downloads'
+          New-Item -ItemType Directory -Force -Path $tools, $downloads | Out-Null
+
+          # llvm-mingw: the portable Windows C/C++ toolchain SuperWonders targets (UCRT, WinRT headers for Switch 2 pads).
+          $llvmZip = Join-Path $downloads 'llvm-mingw.zip'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/llvm-mingw-20261104-ucrt-x86_64.zip' -OutFile $llvmZip
+          Expand-Archive -Path $llvmZip -DestinationPath (Join-Path $tools 'llvm') -Force
+          $clangxx = Get-ChildItem (Join-Path $tools 'llvm') -Recurse -Filter 'clang++.exe' | Select-Object -First 1
+          if (-not $clangxx) { throw 'clang++.exe was not found in the llvm-mingw archive' }
+
+          # Vulkan-Headers at the version this source tree was generated against (tools/gen_vk.py).
+          $vulkan = Join-Path $tools 'vulkan'
+          New-Item -ItemType Directory -Force -Path (Join-Path $vulkan 'Bin'), (Join-Path $vulkan 'Include') | Out-Null
+          $headersZip = Join-Path $downloads 'vulkan-headers.zip'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.357.0.zip' -OutFile $headersZip
+          Expand-Archive -Path $headersZip -DestinationPath (Join-Path $tools 'vulkan-headers') -Force
+          $headersRoot = Get-ChildItem (Join-Path $tools 'vulkan-headers') -Directory | Select-Object -First 1
+          Copy-Item -Path (Join-Path $headersRoot.FullName 'include\*') -Destination (Join-Path $vulkan 'Include') -Recurse -Force
+
+          # glslc (shaderc, Apache-2.0) from the project's official v1.2.0 Windows release package.
+          $releaseZip = Join-Path $downloads 'SuperWonders-v1.2.0-Windows-x64.zip'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/vfjoo888/SuperWonders/releases/download/v1.2.0/SuperWonders-v1.2.0-Windows-x64.zip' -OutFile $releaseZip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($releaseZip)
+          try {
+            $entry = $zip.Entries | Where-Object { $_.FullName -eq 'SuperWonders/game-build/shadertools/glslc.exe' } | Select-Object -First 1
+            if (-not $entry) { throw 'glslc.exe was not found in the v1.2.0 release package' }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $vulkan 'Bin\glslc.exe'), $true)
+          } finally {
+            $zip.Dispose()
+          }
+          & (Join-Path $vulkan 'Bin\glslc.exe') --version
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'sw-tools'
+          $llvmBin = Split-Path (Get-ChildItem (Join-Path $tools 'llvm') -Recurse -Filter 'clang++.exe' | Select-Object -First 1).FullName
+          $vulkan = Join-Path $tools 'vulkan'
+          $env:VULKAN_SDK = $vulkan
+          $env:PATH = "$llvmBin;$(Join-Path $vulkan 'Bin');$env:PATH"
+          $ninja = (Get-Command ninja).Source
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DNX_GAME=wonder `
+            -DNX_GAME_LIBRARY=ON `
+            -DCMAKE_C_COMPILER="$llvmBin\clang.exe" `
+            -DCMAKE_CXX_COMPILER="$llvmBin\clang++.exe" `
+            -DCMAKE_RC_COMPILER="$llvmBin\llvm-rc.exe" `
+            -DCMAKE_MAKE_PROGRAM="$ninja" `
+            -DNX_VULKAN_SDK="$vulkan"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+
+      - name: Build wonder and its CPU-dispatch runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'sw-tools'
+          $llvmBin = Split-Path (Get-ChildItem (Join-Path $tools 'llvm') -Recurse -Filter 'clang++.exe' | Select-Object -First 1).FullName
+          $env:VULKAN_SDK = Join-Path $tools 'vulkan'
+          $env:PATH = "$llvmBin;$(Join-Path $env:VULKAN_SDK 'Bin');$env:PATH"
+          # Building target `wonder` also builds wonder_runtime_v2/v3, copies wonder-launcher.exe and renhdrum.dll.
+          cmake --build build --target wonder --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
+
+      - name: Verify binaries and smoke-test CPU dispatch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @(
+            'wonder.exe',
+            'wonder-launcher.exe',
+            'wonder_runtime_v2.dll',
+            'wonder_runtime_v3.dll',
+            'renhdrum.dll'
+          )
+          foreach ($name in $expected) {
+            $path = Join-Path 'build' $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing expected output: $path" }
+            $item = Get-Item -LiteralPath $path
+            if ($item.Length -le 0) { throw "Empty output: $path" }
+          }
+
+          function Invoke-DispatchCheck([string]$exe, [string]$arg) {
+            $p = Start-Process -FilePath (Resolve-Path -LiteralPath $exe) -ArgumentList $arg -PassThru -Wait -WindowStyle Hidden
+            return $p.ExitCode
+          }
+
+          foreach ($exe in @('build\wonder.exe', 'build\wonder-launcher.exe')) {
+            Remove-Item Env:\NX_FORCE_V2 -ErrorAction SilentlyContinue
+            $tierCode = Invoke-DispatchCheck $exe '--nx-cpu-tier'
+            if ($tierCode -notin 102, 103) { throw "$exe --nx-cpu-tier returned $tierCode (expected 102 or 103)" }
+            $tier = $tierCode - 100
+            $runtimeCode = Invoke-DispatchCheck $exe '--nx-runtime-check'
+            if ($runtimeCode -ne 110 + $tier) { throw "$exe --nx-runtime-check returned $runtimeCode (expected $(110 + $tier))" }
+
+            $env:NX_FORCE_V2 = '1'
+            $forcedTier = Invoke-DispatchCheck $exe '--nx-cpu-tier'
+            if ($forcedTier -ne 102) { throw "$exe --nx-cpu-tier with NX_FORCE_V2=1 returned $forcedTier (expected 102)" }
+            $forcedRuntime = Invoke-DispatchCheck $exe '--nx-runtime-check'
+            if ($forcedRuntime -ne 112) { throw "$exe --nx-runtime-check with NX_FORCE_V2=1 returned $forcedRuntime (expected 112)" }
+            Remove-Item Env:\NX_FORCE_V2 -ErrorAction SilentlyContinue
+            Write-Host "$exe OK: native tier v$tier, forced tier v2, both runtimes loaded"
+          }
+
+          $renhdrumHash = (Get-FileHash 'build\renhdrum.dll' -Algorithm SHA256).Hash
+          $bundledHash = (Get-FileHash 'third_party\renhdrum\renhdrum.dll' -Algorithm SHA256).Hash
+          if ($renhdrumHash -ne $bundledHash) { throw 'build\renhdrum.dll does not match the bundled supporting library' }
+
+          $lines = foreach ($name in $expected) {
+            $hash = (Get-FileHash (Join-Path 'build' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item (Join-Path 'build' $name)).Length
+            "{0}  {1}  ({2} bytes)" -f $hash, $name, $size
+          }
+          $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: Upload built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: SuperWonders-Windows-x64-cpu-dispatch
+          path: |
+            build/wonder.exe
+            build/wonder-launcher.exe
+            build/wonder_runtime_v2.dll
+            build/wonder_runtime_v3.dll
+            build/renhdrum.dll
+          if-no-files-found: error
+          retention-days: 30
