@@ -81,15 +81,19 @@ jobs:
           $env:VULKAN_SDK = $vulkan
           $env:PATH = "$llvmBin;$(Join-Path $vulkan 'Bin');$env:PATH"
           $ninja = (Get-Command ninja).Source
+          # CMake parses backslashes in -D values as escapes, so pass forward-slash paths.
+          $llvmBinCmake = $llvmBin -replace '\\', '/'
+          $vulkanCmake = $vulkan -replace '\\', '/'
+          $ninjaCmake = $ninja -replace '\\', '/'
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DNX_GAME=wonder `
             -DNX_GAME_LIBRARY=ON `
-            -DCMAKE_C_COMPILER="$llvmBin\clang.exe" `
-            -DCMAKE_CXX_COMPILER="$llvmBin\clang++.exe" `
-            -DCMAKE_RC_COMPILER="$llvmBin\llvm-rc.exe" `
-            -DCMAKE_MAKE_PROGRAM="$ninja" `
-            -DNX_VULKAN_SDK="$vulkan"
+            -DCMAKE_C_COMPILER="$llvmBinCmake/clang.exe" `
+            -DCMAKE_CXX_COMPILER="$llvmBinCmake/clang++.exe" `
+            -DCMAKE_RC_COMPILER="$llvmBinCmake/llvm-rc.exe" `
+            -DCMAKE_MAKE_PROGRAM="$ninjaCmake" `
+            -DNX_VULKAN_SDK="$vulkanCmake"
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
 
       - name: Build wonder and its CPU-dispatch runtimes
